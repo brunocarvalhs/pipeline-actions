@@ -1,0 +1,221 @@
+name: Continuous Integration - Build & Distribute
+
+on:
+  push:
+    branches: [ develop ]
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      jdk_version: ${{ steps.config.outputs.jdk_version }}
+      java_distribution: ${{ steps.config.outputs.java_distribution }}
+      gradle_opts: ${{ steps.config.outputs.gradle_opts }}
+      app_name: ${{ steps.config.outputs.app_name }}
+      variants: ${{ steps.config.outputs.variants }}
+      ut_enabled: ${{ steps.config.outputs.ut_enabled }}
+      lint_enabled: ${{ steps.config.outputs.lint_enabled }}
+      detekt_enabled: ${{ steps.config.outputs.detekt_enabled }}
+      build_enabled: ${{ steps.config.outputs.build_enabled }}
+      deploy_enabled: ${{ steps.config.outputs.deploy_enabled }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: config
+        run: |
+          echo "jdk_version=$(yq '.build."java-version"' .github/pipeline-config.yaml)" >> $GITHUB_OUTPUT
+          echo "java_distribution=$(yq '.build."java-distribution" // "temurin"' .github/pipeline-config.yaml)" >> $GITHUB_OUTPUT
+          echo "gradle_opts=$(yq '.build.gradle_opts' .github/pipeline-config.yaml)" >> $GITHUB_OUTPUT
+          echo "app_name=$(yq '.project.name' .github/pipeline-config.yaml)" >> $GITHUB_OUTPUT
+          echo "variants=$(yq -o=json '.build.flavors' .github/pipeline-config.yaml | tr -d '\n')" >> $GITHUB_OUTPUT
+          echo "ut_enabled=$(yq '.test[] | select(.name == "unit_tests") | .enabled' .github/pipeline-config.yaml)" >> $GITHUB_OUTPUT
+          echo "lint_enabled=$(yq '.linters.lint.enabled' .github/pipeline-config.yaml)" >> $GITHUB_OUTPUT
+          echo "detekt_enabled=$(yq '.linters.detekt.enabled' .github/pipeline-config.yaml)" >> $GITHUB_OUTPUT
+          echo "build_enabled=true" >> $GITHUB_OUTPUT
+          echo "deploy_enabled=$(yq '.release.firebase.enabled // false' .github/pipeline-config.yaml)" >> $GITHUB_OUTPUT
+
+  unit-tests:
+    needs: [prepare]
+    if: needs.prepare.outputs.ut_enabled == 'true'
+    runs-on: ubuntu-24.04
+    name: 🧪 Unit Testing
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Environment
+        uses: ./.github/actions/setup-env
+        with:
+          jdk-version: ${{ needs.prepare.outputs.jdk_version }}
+          java-distribution: ${{ needs.prepare.outputs.java_distribution }}
+          dotenv: ${{ secrets.DOTENV || vars.DOTENV }}
+          google-services-json: ${{ secrets.GOOGLE_SERVICE_JSON }}
+
+      - name: Run Unit Tests
+        run: |
+          COMMAND=$(yq '.test[] | select(.name == "unit_tests") | .command' .github/pipeline-config.yaml)
+          chmod +x gradlew
+          $COMMAND
+        env:
+          GRADLE_OPTS: ${{ needs.prepare.outputs.gradle_opts }}
+
+  lint-check:
+    needs: [prepare]
+    if: needs.prepare.outputs.lint_enabled == 'true'
+    runs-on: ubuntu-24.04
+    name: 🧹 Code Style (Lint)
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Environment
+        uses: ./.github/actions/setup-env
+        with:
+          jdk-version: ${{ needs.prepare.outputs.jdk_version }}
+          java-distribution: ${{ needs.prepare.outputs.java_distribution }}
+          dotenv: ${{ secrets.DOTENV || vars.DOTENV }}
+          google-services-json: ${{ secrets.GOOGLE_SERVICE_JSON }}
+
+      - name: Run Lint
+        run: |
+          COMMAND=$(yq '.linters.lint.command' .github/pipeline-config.yaml)
+          chmod +x gradlew
+          $COMMAND
+        env:
+          GRADLE_OPTS: ${{ needs.prepare.outputs.gradle_opts }}
+
+  detekt-check:
+    needs: [prepare]
+    if: needs.prepare.outputs.detekt_enabled == 'true'
+    runs-on: ubuntu-24.04
+    name: 🔍 Static Analysis (Detekt)
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Environment
+        uses: ./.github/actions/setup-env
+        with:
+          jdk-version: ${{ needs.prepare.outputs.jdk_version }}
+          java-distribution: ${{ needs.prepare.outputs.java_distribution }}
+          dotenv: ${{ secrets.DOTENV || vars.DOTENV }}
+          google-services-json: ${{ secrets.GOOGLE_SERVICE_JSON }}
+
+      - name: Run Detekt
+        run: |
+          COMMAND=$(yq '.linters.detekt.command' .github/pipeline-config.yaml)
+          chmod +x gradlew
+          $COMMAND
+        env:
+          GRADLE_OPTS: ${{ needs.prepare.outputs.gradle_opts }}
+
+  build:
+    needs: [prepare, unit-tests, lint-check, detekt-check]
+    if: |
+      always() && 
+      needs.prepare.outputs.build_enabled == 'true' && 
+      (needs.unit-tests.result == 'success' || needs.unit-tests.result == 'skipped') &&
+      (needs.lint-check.result == 'success' || needs.lint-check.result == 'skipped') &&
+      (needs.detekt-check.result == 'success' || needs.detekt-check.result == 'skipped')
+    strategy:
+      matrix:
+        variant: ${{ fromJson(needs.prepare.outputs.variants) }}
+    runs-on: ubuntu-24.04
+    name: 📦 Build APK - ${{ matrix.variant.deploy.firebase.label }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Environment
+        uses: ./.github/actions/setup-env
+        with:
+          jdk-version: ${{ needs.prepare.outputs.jdk_version }}
+          java-distribution: ${{ needs.prepare.outputs.java_distribution }}
+          dotenv: ${{ secrets.DOTENV || vars.DOTENV }}
+          google-services-json: ${{ secrets.GOOGLE_SERVICE_JSON }}
+
+      - name: Build APK
+        run: |
+          chmod +x gradlew
+          ./gradlew ${{ matrix.variant.gradle_task }}
+        env:
+          GRADLE_OPTS: ${{ needs.prepare.outputs.gradle_opts }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEYSTORE_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.variant.artifact_name }}
+          path: ${{ matrix.variant.path }}
+
+  deploy-firebase:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.deploy_enabled == 'true'
+    strategy:
+      matrix:
+        variant: ${{ fromJson(needs.prepare.outputs.variants) }}
+    runs-on: ubuntu-24.04
+    name: 🚀 Firebase Dist - ${{ matrix.variant.deploy.firebase.label }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check Deployment and Get Label
+        id: firebase_config
+        run: |
+          # Use data directly from the matrix variant (agnostic approach)
+          LABEL="${{ matrix.variant.deploy.firebase.label }}"
+          APP_ID="${{ matrix.variant.deploy.firebase.app_id }}"
+          
+          if [ -z "$APP_ID" ] || [ "$APP_ID" == "null" ]; then
+            # Fallback to secret if not defined in flavor
+            APP_ID="${{ secrets.FIREBASE_APP_ID }}"
+          fi
+          
+          if [ -n "$APP_ID" ] && [ "$APP_ID" != "null" ]; then
+            echo "should_deploy=true" >> $GITHUB_OUTPUT
+            echo "label=$LABEL" >> $GITHUB_OUTPUT
+            echo "app_id=$APP_ID" >> $GITHUB_OUTPUT
+          else
+            echo "should_deploy=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Download APK Artifact
+        if: steps.firebase_config.outputs.should_deploy == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.variant.artifact_name }}
+          path: output/
+
+      - name: Install Firebase CLI
+        if: steps.firebase_config.outputs.should_deploy == 'true'
+        run: curl -sL https://firebase.tools | bash
+
+      - name: Upload APK to Firebase App Distribution
+        if: steps.firebase_config.outputs.should_deploy == 'true'
+        run: |
+          APP_ID="${{ steps.firebase_config.outputs.app_id }}"
+          RAW_NOTES=$(yq '.release.firebase.release_notes // "release automatica"' .github/pipeline-config.yaml)
+          GROUPS=$(yq '.release.firebase.groups // ""' .github/pipeline-config.yaml)
+          TESTERS=$(yq '.release.firebase.testers // ""' .github/pipeline-config.yaml)
+          NOTIFICATIONS=$(yq '.release.firebase.notifications // true' .github/pipeline-config.yaml)
+
+          # Create service account file from secret
+          echo '${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}' > service-account.json
+          export GOOGLE_APPLICATION_CREDENTIALS=$PWD/service-account.json
+
+          # Prefix notes with variant label
+          LABEL="${{ steps.firebase_config.outputs.label }}"
+          NOTES="[$LABEL] $RAW_NOTES"
+
+          # Find the APK file
+          APK_FILE=$(find output/ -name "*.apk" | head -n 1)
+
+          # Distribute using service account credentials
+          firebase appdistribution:distribute "$APK_FILE" \
+            --app "$APP_ID" \
+            --release-notes "$NOTES" \
+            ${GROUPS:+--groups "$GROUPS"} \
+            ${TESTERS:+--testers "$TESTERS"} \
+            ${NOTIFICATIONS:+ } ${NOTIFICATIONS:- --no-notifications}

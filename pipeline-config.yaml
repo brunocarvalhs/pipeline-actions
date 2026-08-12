@@ -1,0 +1,116 @@
+# CI/CD Centralized Configuration
+# This file is the source of truth for all pipeline behaviors.
+
+project:
+  name: ""
+  display_name: ""
+  package_name: ""
+
+# Git bot configuration for automated commits
+git:
+  bot_name: ""
+  bot_email: ""
+  branches:
+    main: "master"
+    develop: "develop"
+
+# File paths used across the pipeline
+paths:
+  gradle_file: ""
+  changelog: ""
+  keystore: ""
+  apk_debug: ""
+  apk_release: ""
+  aab_release: ""
+
+# Global Build Settings
+build:
+  java-distribution: "temurin"
+  java-version: "17"
+  gradle-version: "8.3.1"
+  gradle_opts: "-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx3072m"
+  ignore-cache: false
+  
+  # Build variants (flavors)
+  flavors:
+    - name: "debug"
+      description: "Development / Internal Testing"
+      gradle_task: "assembleDebug"
+      enabled: true
+      path: "app/build/outputs/apk/debug/*.apk"
+      artifact_name: ""
+      deploy:
+        firebase:
+          label: "DEBUG"
+          app_id: ""
+          
+    - name: "release"
+      description: "Production Ready APK"
+      gradle_task: "assembleRelease"
+      enabled: true
+      path: "app/build/outputs/apk/release/*.apk"
+      artifact_name: ""
+      deploy:
+        firebase:
+          label: "RELEASE"
+          app_id: ""
+
+# Test Suites
+test:
+  - name: "unit_tests"
+    description: "Business Logic & Unit Testing"
+    enabled: true
+    command: "./gradlew testDebug"
+    path: 
+      - "app/build/reports/tests/testDebugUnitTest/index.html"
+    gradlew-path: "."
+    build-path: "app/build/reports/tests/testDebugUnitTest/index.html"
+    reporter-type: "html"
+    reporter-path: "app/build/reports/tests/testDebugUnitTest/index.html"
+
+# Static Analysis & Linters
+linters:
+  lint:
+    name: "Android Lint"
+    description: "Android Layout & Performance Checks"
+    enabled: true
+    command: "./gradlew lintDebug"
+  detekt:
+    name: "Detekt"
+    description: "Kotlin Static Code Analysis"
+    enabled: true
+    command: "./gradlew detekt"
+
+# Store & GitHub Release Settings
+release:
+  enabled: true
+  command_aab: "./gradlew bundleRelease"
+  firebase:
+    enabled: true
+    groups: "testers"
+    notifications: false
+  github_release:
+    draft: false
+    prerelease: false
+  google_play:
+    track: "production"
+    status: "completed"
+    user_fraction: 0.5
+
+# Danger JS Rules and Settings
+danger:
+  enabled: true
+  node_version: 24
+  rules:
+    pr_size_limit: 500
+    jira_pattern: "\\[?[A-Z]{2,}-\\d+\\]?"
+    naming:
+      resource_prefixes:
+        
+      suffixes:
+        ViewModel: 'ViewModel'
+        Repository: 'Repository'
+        RepositoryImpl: 'RepositoryImpl'
+    architecture:
+      rules:
+        
